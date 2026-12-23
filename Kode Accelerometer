@@ -1,0 +1,598 @@
+"""ESP32 MicroPython: setpoint serial -> motor PID -> RPM encoder & prediksi RF + OLED 0.91".
+
+File di ESP32: prediksiRPM.py (atau main.py), model_rf.bin, ssd1306.py
+Format perintah via terminal serial: 40 ENTER, 60 ENTER, 80 ENTER,
+100 ENTER, 0 ENTER (STOP), STATUS ENTER.
+
+OLED menampilkan: SETPOINT, RPM encoder, RPM prediksi ML, selisih, PWM.
+"""
+from machine import Pin, PWM, I2C, disable_irq, enable_irq
+from array import array
+import time
+import gc
+import sys
+import struct
+import math
+try:
+    import select
+except ImportError:
+    import uselect as select
+
+N = 400
+PI2 = 2.0 * math.pi
+ROOT_CACHE = {}
+HANN = [0.5 - 0.5 * math.cos(PI2 * i / (N - 1)) for i in range(N)]
+
+
+def _roots(n):
+    roots = ROOT_CACHE.get(n)
+    if roots is None:
+        roots = [complex(math.cos(-PI2 * k / n), math.sin(-PI2 * k / n))
+                 for k in range(n)]
+        ROOT_CACHE[n] = roots
+    return roots
+
+
+def _fft_mixed(values, service=None):
+    n = len(values)
+    if n == 1:
+        return values
+    radix = 2 if n % 2 == 0 else (5 if n % 5 == 0 else 0)
+    if not radix:
+        raise ValueError('FFT butuh n dengan faktor 2/5')
+    parts = [_fft_mixed(values[j::radix], service) for j in range(radix)]
+    m = n // radix
+    root = _roots(n)
+    out = [0j] * n
+    for k in range(n):
+        idx = k % m
+        val = 0j
+        for j in range(radix):
+            val += parts[j][idx] * root[(j * k) % n]
+        out[k] = val
+        if service is not None and (k & 63) == 0:
+            service()
+    return out
+
+
+def _one_axis(raw, t_us, scale, service):
+    """Menerima array int16 data raw & timestamp relatif mikrodetik."""
+    n = N
+    duration_us = t_us[n - 1] - t_us[0]
+    if duration_us <= 0:
+        raise ValueError('Timestamp akuisisi tidak monoton')
+    fs = (n - 1) * 1e6 / duration_us
+    period = duration_us / (n - 1)
+    uniform = [0.0] * n
+    j = 0
+    for i in range(n):
+        target = t_us[0] + i * period
+        while j < n - 2 and t_us[j + 1] < target:
+            j += 1
+        a = t_us[j]
+        b = t_us[j + 1]
+        frac = (target - a) / (b - a) if b > a else 0.0
+        uniform[i] = (raw[j] + frac * (raw[j + 1] - raw[j])) / scale
+        if service is not None and (i & 63) == 0:
+            service()
+    avg = sum(uniform) / n
+    x = [v - avg for v in uniform]
+    del uniform
+    sum2 = 0.0
+    min_v = x[0]
+    max_v = x[0]
+    peak = 0.0
+    for v in x:
+        sum2 += v * v
+        if v < min_v:
+            min_v = v
+        if v > max_v:
+            max_v = v
+        a = abs(v)
+        if a > peak:
+            peak = a
+    std = math.sqrt(sum2 / n)
+    if std > 1e-10:
+        inv_std = 1.0 / std
+        kurt = 0.0
+        for v in x:
+            z = v * inv_std
+            kurt += z * z * z * z
+        kurt /= n
+    else:
+        kurt = 0.0
+
+    spec = _fft_mixed([complex(x[i] * HANN[i], 0) for i in range(n)], service)
+    del x
+    upper = min(95.0, fs * 0.48)
+    energy = 0.0
+    weighted_freq = 0.0
+    max_power = -1.0
+    dom_freq = 0.0
+    band = [0.0, 0.0, 0.0, 0.0]
+    for k in range(n // 2 + 1):
+        z = spec[k]
+        p = z.real * z.real + z.imag * z.imag
+        freq = k * fs / n
+        if freq >= 2.0 and freq <= upper:
+            energy += p
+            weighted_freq += freq * p
+            if p > max_power:
+                max_power = p
+                dom_freq = freq
+        if freq >= 2.0 and freq < min(10.0, upper + 1e-9):
+            band[0] += p
+        if freq >= 10.0 and freq < min(30.0, upper + 1e-9):
+            band[1] += p
+        if freq >= 30.0 and freq < min(60.0, upper + 1e-9):
+            band[2] += p
+        if freq >= 60.0 and freq < min(95.0, upper + 1e-9):
+            band[3] += p
+        if service is not None and (k & 63) == 0:
+            service()
+    del spec
+    if energy < 1e-15:
+        dom_freq = 0.0
+        centroid = 0.0
+        energy = 0.0
+    else:
+        centroid = weighted_freq / energy
+    return [std, std, peak, max_v - min_v, kurt, dom_freq,
+            centroid, math.log(1.0 + energy),
+            math.log(1.0 + band[0]), math.log(1.0 + band[1]),
+            math.log(1.0 + band[2]), math.log(1.0 + band[3])]
+
+
+def extract(ax_raw, ay_raw, az_raw, times_us, acc_scale=8192.0,
+            service=None):
+    if not (len(ax_raw) == len(ay_raw) == len(az_raw) == len(times_us) == N):
+        raise ValueError('Semua buffer harus 400 sampel')
+    feats = []
+    for axis_raw in (ax_raw, ay_raw, az_raw):
+        feats.extend(_one_axis(axis_raw, times_us, acc_scale, service))
+        gc.collect()
+    return feats
+
+
+# ======= Mesin inferensi RFR2: per pohon, hemat RAM =======
+NODE_FMT = '<BHHff'
+NODE_BYTES = 13
+
+
+def predict(features, filename='model_rf.bin', service=None):
+    with open(filename, 'rb') as f:
+        if f.read(4) != b'RFR2':
+            raise ValueError('Berkas model bukan format RFR2; ekspor ulang dari Colab baru')
+        n_trees, n_features = struct.unpack('<HH', f.read(4))
+        if len(features) != n_features or n_trees < 1:
+            raise ValueError('Dimensi fitur atau jumlah pohon tidak sesuai')
+        total = 0.0
+        for tree_i in range(n_trees):
+            b = f.read(2)
+            if len(b) != 2:
+                raise OSError('Model terpotong pada header pohon')
+            n_nodes = struct.unpack('<H', b)[0]
+            if n_nodes < 1:
+                raise ValueError('Pohon model kosong')
+            start = f.tell()
+            size = n_nodes * NODE_BYTES
+            if size <= 8192:
+                data = f.read(size)
+                if len(data) != size:
+                    raise OSError('Data model terpotong')
+            else:
+                data = None
+            node = 0
+            depth = 0
+            while True:
+                if node >= n_nodes:
+                    raise ValueError('Node model tidak valid')
+                if data is not None:
+                    feat, left, right, threshold, value = struct.unpack_from(
+                        NODE_FMT, data, node * NODE_BYTES)
+                else:
+                    f.seek(start + node * NODE_BYTES)
+                    b = f.read(NODE_BYTES)
+                    if len(b) != NODE_BYTES:
+                        raise OSError('Data model terpotong saat traversal')
+                    feat, left, right, threshold, value = struct.unpack(NODE_FMT, b)
+                if feat == 255:
+                    total += value
+                    break
+                node = left if features[feat] <= threshold else right
+                depth += 1
+                if depth > n_nodes:
+                    raise ValueError('Siklus pada struktur pohon model')
+            if data is None:
+                f.seek(start + size)
+            if service is not None and (tree_i & 3) == 0:
+                service()
+    return total / n_trees
+
+
+# --------------- Pin ---------------
+PIN_ENA = 25             # L298N ENA (jumper dilepas)
+PIN_IN1 = 27             # L298N IN1
+PIN_IN2 = 26             # L298N IN2
+PIN_ENCODER_A = 18      # Motor encoder C1
+PIN_ENCODER_B = 19      # Motor encoder C2
+PIN_SDA = 21             # MPU6050 + OLED SDA
+PIN_SCL = 22             # MPU6050 + OLED SCL
+
+# --------------- Kontrol motor ---------
+PPR = 330
+KP = 1.0
+KI = 20.3
+KD = 0.0
+MAX_INTEGRAL = 1000.0
+MIN_PWM = 200
+PWM_FREQ = 1000        # Hz
+CONTROL_PERIOD_MS = 50
+MAX_SETPOINT = 150
+
+# --------------- MPU & model ---------------
+SAMPLE_HZ = 200
+SAMPLE_PERIOD_US = 1000000 // SAMPLE_HZ  # 5 ms
+ACCEL_RANGE_G = 4
+ACC_SCALE = 8192.0 if ACCEL_RANGE_G == 4 else 4096.0
+MODEL_FILE = 'model_rf.bin'
+OUTPUT_MODE = 'TABLE'    # 'TABLE' mudah dibaca; 'CSV' untuk logger laptop
+
+# Motor terhenti saat startup.
+forward_pin = Pin(PIN_IN1, Pin.OUT, value=0)
+backward_pin = Pin(PIN_IN2, Pin.OUT, value=0)
+enable_pwm = PWM(Pin(PIN_ENA), freq=PWM_FREQ)
+enable_pwm.duty(0)
+
+enc_a = Pin(PIN_ENCODER_A, Pin.IN)
+enc_b = Pin(PIN_ENCODER_B, Pin.IN)
+encoder_value = 0
+last_encoder = 0
+last_control_ms = time.ticks_ms()
+integral = 0.0
+last_error = 0.0
+rpm_pid = 0.0
+pwm_val = 0
+pid_sequence = 0
+setpoint = 0
+version = 0
+serial_buffer = ''
+
+# --------------- OLED 0.91" (128x32) ---------------
+oled = None
+
+
+def oled_pesan(a, b='', c='', d=''):
+    """Tulis maksimal 4 baris (16 karakter per baris)."""
+    if oled is None:
+        return
+    try:
+        oled.fill(0)
+        oled.text(a, 0, 0)
+        oled.text(b, 0, 8)
+        oled.text(c, 0, 16)
+        oled.text(d, 0, 24)
+        oled.show()
+    except Exception as e:
+        print('OLED error:', e)
+
+
+def oled_init(i2c):
+    global oled
+    try:
+        ada = i2c.scan()
+        alamat = 0x3C if 0x3C in ada else (0x3D if 0x3D in ada else None)
+        if alamat is None:
+            print('OLED tidak ditemukan, lanjut tanpa layar. I2C:', ada)
+            return
+        import ssd1306
+        oled = ssd1306.SSD1306_I2C(128, 32, i2c, alamat)
+        print('OLED aktif di alamat 0x%02x' % alamat)
+        oled_pesan('RPM Monitor', 'ESP32 + MPU6050', 'Memulai...')
+    except Exception as e:
+        print('OLED gagal init:', e)
+
+
+def oled_stop():
+    oled_pesan('SET :   0 rpm', 'Motor STOP', 'Ketik setpoint:', '40/60/80/100')
+
+
+def oled_menghitung(sp):
+    oled_pesan('SET :%4d rpm' % sp, 'Mengukur...', 'Tunggu +-3 detik')
+
+
+def oled_tampil(sp, enc, pred, sel, pwm):
+    oled_pesan('SET :%4d rpm' % sp,
+               'ENC :%6.1f rpm' % enc,
+               'ML  :%6.1f rpm' % pred,
+               'Sel:%+.1f P:%d' % (sel, pwm))
+
+
+def encoder_irq(pin):
+    global encoder_value
+    if enc_a.value() > enc_b.value():
+        encoder_value += 1
+    else:
+        encoder_value -= 1
+
+
+def encoder_count():
+    irq_state = disable_irq()
+    value = encoder_value
+    enable_irq(irq_state)
+    return value
+
+
+def stop_motor():
+    global pwm_val
+    enable_pwm.duty(0)
+    forward_pin.value(0)
+    backward_pin.value(0)
+    pwm_val = 0
+
+
+def reset_pid():
+    global last_encoder, last_control_ms, integral, last_error, rpm_pid
+    last_encoder = encoder_count()
+    last_control_ms = time.ticks_ms()
+    integral = 0.0
+    last_error = 0.0
+    rpm_pid = 0.0
+
+
+def pid_step():
+    global last_encoder, last_control_ms, integral, last_error, rpm_pid, pwm_val, pid_sequence
+    if setpoint == 0:
+        return
+    now = time.ticks_ms()
+    delta_ms = time.ticks_diff(now, last_control_ms)
+    if delta_ms < CONTROL_PERIOD_MS:
+        return
+    dt = delta_ms / 1000.0 if delta_ms > 0 else 1e-6
+    last_control_ms = now
+    count = encoder_count()
+    dp = count - last_encoder
+    last_encoder = count
+    rpm_pid = (dp / PPR) * (60.0 / dt)
+    pid_sequence += 1
+
+    error = setpoint - rpm_pid
+    integral += error * dt
+    integral = min(max(integral, -MAX_INTEGRAL), MAX_INTEGRAL)
+    derivative = (error - last_error) / dt
+    output = KP * error + KI * integral + KD * derivative
+    last_error = error
+
+    pwm_val = min(max(int(abs(output)), 0), 1023)
+    if abs(error) > 1 and pwm_val > 0:
+        pwm_val = max(pwm_val, MIN_PWM)
+    enable_pwm.duty(pwm_val)
+    if output >= 0:
+        forward_pin.value(0)
+        backward_pin.value(1)
+    else:
+        forward_pin.value(1)
+        backward_pin.value(0)
+
+
+def print_table_header():
+    print('')
+    print('  TARGET | ENCODER | PREDIKSI |  SELISIH |  PWM | HITUNG')
+    print('  -------+---------+----------+----------+------+--------')
+
+
+def show_result(target, encoder, predicted, delta, pwm, compute_ms, fs, late, encoder_mean):
+    if OUTPUT_MODE == 'CSV':
+        print('RESULT,%.1f,%.2f,%.2f,%+.2f,%d,%d,%.1f,%d,%.2f' %
+              (target, encoder, predicted, delta, pwm, compute_ms,
+               fs, late, encoder_mean))
+    else:
+        print('  %6.0f | %7.2f | %8.2f | %+8.2f | %4d | %4d ms' %
+              (target, encoder, predicted, delta, pwm, compute_ms))
+
+
+def parse_command(cmd):
+    global setpoint, version
+    cmd = cmd.strip().upper()
+    if not cmd:
+        return
+    if cmd in ('STATUS', 'S'):
+        print('STATUS,target=%d,encoder_pid=%.2f,pwm=%d,mem_free=%d' %
+              (setpoint, rpm_pid, pwm_val, gc.mem_free()))
+        return
+    try:
+        rpm = int(cmd)
+    except ValueError:
+        print('Perintah tidak dikenal. Ketik 40, 60, 80, 100, 0, STATUS')
+        return
+    if not 0 <= rpm <= MAX_SETPOINT:
+        print('Setpoint harus 0..%d RPM' % MAX_SETPOINT)
+        return
+    if rpm == setpoint:
+        print('Setpoint tetap %d RPM' % rpm)
+        return
+    setpoint = rpm
+    version += 1
+    stop_motor()
+    reset_pid()
+    if OUTPUT_MODE == 'CSV':
+        print('SETPOINT,%d' % rpm)
+    else:
+        print('\nSetpoint baru: %d RPM' % rpm)
+        print_table_header()
+
+
+serial_poll = select.poll()
+serial_poll.register(sys.stdin, select.POLLIN)
+
+
+def check_serial():
+    global serial_buffer
+    for _ in range(24):
+        if not serial_poll.poll(0):
+            break
+        ch = sys.stdin.read(1)
+        if not ch:
+            break
+        if ch == '\r' or ch == '\n':
+            if serial_buffer:
+                parse_command(serial_buffer)
+                serial_buffer = ''
+        elif ch == '\b' or ch == '\x7f':
+            serial_buffer = serial_buffer[:-1]
+        elif len(serial_buffer) < 20:
+            serial_buffer += ch
+
+
+class NewSetpoint(Exception):
+    pass
+
+
+def service(expected_version=None):
+    check_serial()
+    pid_step()
+    if expected_version is not None and version != expected_version:
+        raise NewSetpoint()
+
+
+def init_mpu():
+    i2c = I2C(0, sda=Pin(PIN_SDA), scl=Pin(PIN_SCL), freq=400000)
+    found = i2c.scan()
+    if 0x68 in found:
+        addr = 0x68
+    elif 0x69 in found:
+        addr = 0x69
+    else:
+        raise OSError('MPU6050 tidak ditemukan, alamat I2C=%s' % found)
+    i2c.writeto_mem(addr, 0x6B, b'\x00')
+    time.sleep_ms(100)
+    i2c.writeto_mem(addr, 0x1A, b'\x02')  # DLPF=2
+    i2c.writeto_mem(addr, 0x19, b'\x04')  # Sample rate 200Hz
+    i2c.writeto_mem(addr, 0x1C,
+                    b'\x08' if ACCEL_RANGE_G == 4 else b'\x10')
+    return i2c, addr
+
+
+def acquire(i2c, addr, current_version):
+    """Ambil 400 sampel, tetap jalankan PID 50 ms."""
+    ax = array('h', [0] * N)
+    ay = array('h', [0] * N)
+    az = array('h', [0] * N)
+    ts = array('I', [0] * N)
+    tick0 = time.ticks_us()
+    next_tick = tick0
+    count0 = encoder_count()
+    rpm_samples = []
+    last_pid_sequence = pid_sequence
+    max_late = 0
+    for k in range(N):
+        service(current_version)
+        while time.ticks_diff(next_tick, time.ticks_us()) > 0:
+            service(current_version)
+            time.sleep_us(100)
+        if pid_sequence != last_pid_sequence:
+            rpm_samples.append(abs(rpm_pid))
+            last_pid_sequence = pid_sequence
+        stamp = time.ticks_us()
+        ts[k] = time.ticks_diff(stamp, tick0)
+        v = i2c.readfrom_mem(addr, 0x3B, 6)
+        ax[k], ay[k], az[k] = struct.unpack('>hhh', v)
+        next_tick = time.ticks_add(next_tick, SAMPLE_PERIOD_US)
+        lateness = time.ticks_diff(time.ticks_us(), next_tick)
+        if lateness > max_late:
+            max_late = lateness
+        if lateness >= SAMPLE_PERIOD_US:
+            next_tick = time.ticks_add(time.ticks_us(), SAMPLE_PERIOD_US)
+    count1 = encoder_count()
+    duration_s = (ts[-1] - ts[0]) / 1e6
+    rpm_pulse_mean = abs(count1 - count0) * 60.0 / (PPR * duration_s)
+    if rpm_samples:
+        rpm_samples.sort()
+        mid = len(rpm_samples) // 2
+        rpm_window = (rpm_samples[mid] if len(rpm_samples) % 2
+                      else (rpm_samples[mid - 1] + rpm_samples[mid]) / 2)
+    else:
+        rpm_window = rpm_pulse_mean
+    return ax, ay, az, ts, rpm_window, rpm_pulse_mean, max_late
+
+
+def main():
+    with open(MODEL_FILE, 'rb') as f:
+        header = f.read(8)
+        if len(header) != 8 or header[:4] != b'RFR2':
+            raise ValueError('Format model bukan RFR2 atau file belum lengkap')
+        n_trees, n_features = struct.unpack('<HH', header[4:])
+        if n_trees < 1 or n_features != 36:
+            raise ValueError('Model tidak sesuai: pohon=%d, fitur=%d' %
+                             (n_trees, n_features))
+    print('MODEL_OK,RFR2,trees=%d,features=%d' % (n_trees, n_features))
+    i2c, addr = init_mpu()
+    oled_init(i2c)
+    shown_sp = -1
+    enc_a.irq(trigger=Pin.IRQ_RISING, handler=encoder_irq)
+    print('ESP32 + encoder + MPU6050 + Random Forest Regression + OLED')
+    print('MPU=0x%02x; range=+/-%dg; sampling=%dHz; N=%d' %
+          (addr, ACCEL_RANGE_G, SAMPLE_HZ, N))
+    print('Pin: ENA=25 IN1=27 IN2=26 EncA=18 EncB=19 SDA=21 SCL=22')
+    print('Ketik setpoint (misal 40 atau 60), Enter; 0=STOP, STATUS=info')
+    print('Inferensi setiap ~2 detik + waktu FFT/RF; PID tetap berjalan.')
+    if OUTPUT_MODE == 'CSV':
+        print('Kolom: target,encoder_median,ml,error_ml,pwm,compute_ms,fs_hz,late_us,encoder_mean')
+    else:
+        print('Format tabel: SELISIH = RPM prediksi - RPM encoder')
+        print('STATUS untuk detail; 0 untuk menghentikan motor.')
+    oled_stop()
+    shown_sp = 0
+    slow_warned = False
+    try:
+        while True:
+            service()
+            if setpoint <= 0:
+                if shown_sp != 0:
+                    oled_stop()
+                    shown_sp = 0
+                time.sleep_ms(25)
+                continue
+            if shown_sp != setpoint:
+                oled_menghitung(setpoint)
+                shown_sp = setpoint
+            current_version = version
+            try:
+                gc.collect()
+                ax, ay, az, ts, encoder_rpm, encoder_mean, max_late = acquire(
+                    i2c, addr, current_version)
+                duration_s = (ts[-1] - ts[0]) / 1e6
+                fs = (N - 1) / duration_s
+                t0 = time.ticks_ms()
+                sv = lambda: service(current_version)
+                features = extract(ax, ay, az, ts, ACC_SCALE, sv)
+                del ax, ay, az, ts
+                gc.collect()
+                rpm_ml = predict(features, MODEL_FILE, sv)
+                elapsed_ms = time.ticks_diff(time.ticks_ms(), t0)
+                delta_ml = rpm_ml - encoder_rpm
+                show_result(setpoint, encoder_rpm, rpm_ml, delta_ml,
+                            pwm_val, elapsed_ms, fs, max_late, encoder_mean)
+                oled_tampil(setpoint, encoder_rpm, rpm_ml, delta_ml, pwm_val)
+                del features
+                gc.collect()
+                if elapsed_ms > 1500 and not slow_warned:
+                    if OUTPUT_MODE == 'TABLE':
+                        print('  Info: perhitungan memerlukan >1,5 detik; hasil akan keluar lebih jarang.')
+                    else:
+                        print('CATATAN: perhitungan lambat; interval hasil >3.5 detik')
+                    slow_warned = True
+            except NewSetpoint:
+                gc.collect()
+                continue
+    finally:
+        stop_motor()
+        enc_a.irq(handler=None)
+        oled_pesan('Motor berhenti', 'Program selesai')
+        print('Motor berhenti')
+
+
+try:
+    main()
+except KeyboardInterrupt:
+    print('Dihentikan dengan Ctrl+C')
